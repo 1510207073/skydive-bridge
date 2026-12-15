@@ -1,0 +1,21 @@
+{
+  "tools": [
+    "skydive_run",
+    "skydive_self_test",
+    "skydive_status",
+    "skydive_stop"
+  ],
+  "client": "codex app-server",
+  "ready": true,
+  "run": {
+    "submitted": true,
+    "verified": true,
+    "cancelled": false,
+    "working_seen": true,
+    "state": "verified",
+    "action_ms": 6893,
+    "elapsed_ms": 7073
+  },
+  "fixture_match": true,
+  "ok": true
+}
