@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +13,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = os.name == "nt"
+PYTHON = ROOT / (".venv/Scripts/python.exe" if WINDOWS else ".venv/bin/python")
 REQUIRED = {"skydive_status", "skydive_run", "skydive_self_test", "skydive_stop"}
 FLAGS = {
     "ok",
@@ -37,11 +40,17 @@ FLAGS = {
     "draft",
     "voice",
     "working",
+    "editor",
+    "open",
+    "stop_button",
+    "send_button",
+    "automation_ready",
+    "bridge_active",
 }
 
 
-def sanitized(result):
-    """Parse SDK structured results or JSON text without logging private content."""
+def decode(result):
+    """Handle both structured MCP responses and the text fallback."""
     if result.isError:
         return None
     data = result.structuredContent
@@ -51,13 +60,18 @@ def sanitized(result):
         data = data["result"]
     if isinstance(data, str):
         data = json.loads(data)
+    return data if isinstance(data, dict) else None
+
+
+def sanitized(data):
+    """Keep only flags, timings and short status codes."""
     if not isinstance(data, dict):
         return None
     clean = {k: v for k, v in data.items() if k in FLAGS and type(v) is bool}
     for k in ("elapsed_ms", "action_ms"):
         if type(data.get(k)) is int:
             clean[k] = data[k]
-    for k in ("error", "state"):
+    for k in ("error", "state", "reason"):
         v = data.get(k)
         if (
             isinstance(v, str)
@@ -70,9 +84,16 @@ def sanitized(result):
 
 
 async def check(report):
+    env = {}
+    if WINDOWS:
+        for field in ("EXE", "WINDOW", "EDITOR", "SEND", "STOP", "WORKING", "VOICE", "RESULT_ID"):
+            name = "SKYDIVE_WIN_" + field
+            if name in os.environ:
+                env[name] = os.environ[name]
     server = StdioServerParameters(
-        command=str(ROOT / ".venv/bin/python"),
-        args=[str(ROOT / "src/server.py")],
+        command=str(PYTHON),
+        args=["-IB", str(ROOT / "src/server.py")],
+        env=env,
         cwd=ROOT,
     )
     async with asyncio.timeout(65):
@@ -89,11 +110,13 @@ async def check(report):
                 report["missing"] = sorted(REQUIRED - names)
                 return
             report["stage"] = "skydive_status"
-            status = sanitized(await session.call_tool("skydive_status", {}))
-            if status is None:
+            status = sanitized(decode(await session.call_tool("skydive_status", {})))
+            if not status or "ready" not in status:
                 return
             report["status"] = status
             if report["mode"] != "status":
+                if not status["ready"]:
+                    return
                 report["stage"] = "skydive_self_test"
                 cancel = report["mode"] == "cancel"
                 started = time.monotonic()
@@ -101,10 +124,26 @@ async def check(report):
                     "skydive_self_test", {"cancel": True} if cancel else {}
                 )
                 report["self_test_ms"] = round((time.monotonic() - started) * 1000)
-                report["self_test"] = sanitized(result)
+                report["self_test"] = sanitized(decode(result))
                 key = "cancelled" if cancel else "verified"
                 if not report["self_test"] or report["self_test"].get(key) is not True:
                     return
+                if cancel and not (
+                    report["self_test"].get("working_seen")
+                    and report["self_test"].get("stopped")
+                ):
+                    return
+                if WINDOWS:
+                    report["stage"] = "last_result"
+                    after = decode(await session.call_tool("skydive_status", {}))
+                    last = sanitized((after or {}).get("last_result"))
+                    report["last_result"] = last
+                    if (
+                        not last
+                        or last.get(key) is not True
+                        or last.get("state") != report["self_test"].get("state")
+                    ):
+                        return
             report["stage"] = "done"
 
 

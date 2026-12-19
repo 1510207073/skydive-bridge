@@ -1,16 +1,22 @@
 # Skydive Bridge for Codex
 
-Ask Codex to hand a short task to Skydive on your Mac, watch it work, and get the result back in the same conversation.
+Ask Codex to hand a short task to a local Skydive window, watch it work, and get the result back in the same conversation.
 
 > Open Calculator, then ask Codex, “Use Skydive to multiply 37 by 17 in Calculator. Check that 629 appears, then stop.”
 
 ![The local demo window where Skydive enters a random code and clicks Verify](docs/demo.png)
 
-In this [live run](docs/demo-result.json), the Codex test client generated a random code. Skydive entered it and clicked **Verify**. The client checked both the on-screen confirmation and the independent receipt written by the button. The 7.07 seconds shown are for this one run.
+In this [macOS live run](docs/demo-result.json), the Codex test client generated a random code. Skydive entered it and clicked **Verify**. The client checked both the on-screen confirmation and the independent receipt written by the button. The 7.07 seconds shown are for this one run.
 
-**Experimental and unofficial.** This local MCP server uses macOS Accessibility to type into the official Skydive interface. It adds four tools to Codex and leaves Computer Use available. Changes to the app or its English interface labels can break the bridge.
+**Experimental and unofficial.** The same four stdio MCP tools use macOS Accessibility or Windows UI Automation. Changes to the app, its controls or language can break the bridge.
 
 **Live tasks use your visible desktop and consume Skydive usage allowance.** Hide private windows first. Keep an eye on the screen and leave the mouse and keyboard free. Click **Stop** in Skydive if you need to intervene.
+
+## Windows (experimental)
+
+See the [Windows setup, checks and limitations / Windows 配置、测试与限制](docs/windows.md). The Windows adapter requires an already running, compatible local UI. This project does not establish whether your account or Windows installation has one. The selectors are configurable examples and have not been validated against a real Windows Skydive window.
+
+Build with Python 3.11+ and the .NET Framework 4.x compiler. No Swift, elevation or persistent MCP registration is needed. Run the steps in the Windows guide separately to distinguish offline tests, simulated desktop tests and metered tasks.
 
 ## Install on macOS
 
@@ -28,7 +34,7 @@ codex mcp get skydive
 
 The build runs `uv sync --frozen` and compiles the Swift helper and demo app. Codex stores the full paths, so keep this folder in place. If you move it, remove the registration and repeat the setup.
 
-## Try the demo
+## Try the demo on macOS
 
 Start a new Codex chat and ask **“Call skydive_status and tell me whether it's ready.”** This check leaves the desktop alone.
 
@@ -42,12 +48,12 @@ When you're ready to use the desktop, ask **“Run skydive_self_test once and re
 
 | MCP tool | What it does |
 | --- | --- |
-| `skydive_status` | Check installation, permissions, and session state without starting a task. |
+| `skydive_status` | Read UI state, `bridge_active` and the last completed report in this MCP process. Pass `{"include_result_text": true}` to include an explicitly configured Windows reply. |
 | `skydive_self_test` | Run the live demo. Pass `{"cancel": true}` to test stopping it mid-task. |
-| `skydive_run` | Send one task to an already open app. Use its macOS bundle ID to identify it. |
+| `skydive_run` | Send one task and wait for its report. Use a macOS bundle ID or a Windows executable filename such as `notepad.exe` in `app_bundle_id`. |
 | `skydive_stop` | Request cancellation of the current bridge task. Check the original call for `stopped` and `cancelled`. |
 
-For the Calculator example, open a fresh Calculator window and give `skydive_run` these arguments.
+For the macOS Calculator example, open a fresh Calculator window and give `skydive_run` these arguments.
 
 ```json
 {
@@ -60,7 +66,7 @@ For the Calculator example, open a fresh Calculator window and give `skydive_run
 
 `timeout_seconds` accepts 5–45 seconds and defaults to 30. Choose a distinctive `expected_text` that appears only after the action. The bridge declines to submit if that text is already present.
 
-A successful submission means the bridge sent Return. For a regular task, `verified: true` means the bridge saw Skydive work, return to idle, and the expected text appear in the target window's accessible controls. A matching label or input field can produce a false positive. Without `expected_text`, check the result yourself. After a timeout or uncertain submission, inspect the screen before trying again.
+A successful submission means the bridge sent Return on macOS or invoked the Windows send button. For a regular task, `verified: true` means the bridge saw Skydive work, return to idle, and the expected text appear in the target window's accessible controls. A matching label or input field can produce a false positive. Without `expected_text`, check the result yourself. After a timeout or uncertain submission, inspect the screen before trying again.
 
 ## Limits and privacy
 
@@ -68,7 +74,7 @@ A successful submission means the bridge sent Return. For a regular task, `verif
 - The target app is named in the instructions. Skydive can still see and interact with the rest of the visible desktop. Stick to low-risk tasks. Keep passwords, payments, messages, publishing, deletion, and permission changes out of scope.
 - The bridge communicates over standard input and output. It does not capture screenshots, read account credentials, or start a network listener. Codex and Skydive still use their normal online services.
 
-## Test from Terminal
+## Test from Terminal on macOS
 
 Run the unit tests and a read-only MCP check from the project folder.
 
@@ -87,7 +93,7 @@ These optional commands use the real desktop and consume allowance. Run one at a
 
 ## Remove
 
-Finish any active task, then run `codex mcp remove skydive`. This removes the Codex registration. You can then delete the project folder. The official ChatGPT and Skydive apps stay installed.
+Finish any active task. If you registered the server persistently, run `codex mcp remove skydive` to remove that registration. The Windows guide uses session-only configuration. You can then delete the project folder. The official ChatGPT and Skydive apps stay installed.
 
 ## License
 
