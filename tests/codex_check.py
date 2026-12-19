@@ -4,16 +4,32 @@ import argparse
 import json
 import os
 import secrets
-import signal
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_ID = "local.skydivebridge.verification"
-FIX = ROOT / ".build/BridgeLab.app/Contents/MacOS/SkydiveFixture"
+WINDOWS = os.name == "nt"
+PYTHON = ROOT / (".venv/Scripts/python.exe" if WINDOWS else ".venv/bin/python")
+APP_ID = "SkydiveFixture.exe" if WINDOWS else "local.skydivebridge.verification"
+FIX = ROOT / (
+    ".build/SkydiveFixture.exe"
+    if WINDOWS
+    else ".build/BridgeLab.app/Contents/MacOS/SkydiveFixture"
+)
+REQUIRED = {"skydive_status", "skydive_run", "skydive_self_test", "skydive_stop"}
+RUN_FIELDS = {
+    "submitted",
+    "verified",
+    "working_seen",
+    "stopped",
+    "elapsed_ms",
+    "action_ms",
+    "cancelled",
+}
 
 
 def rpc(p, method, params, idx):
@@ -52,6 +68,8 @@ def check(p, live, hold=False):
     found = next(x for x in servers["data"] if x["name"] == "skydive")
     report = {"tools": sorted(found["tools"]), "client": "codex app-server"}
     print("Found", report["tools"], flush=True)
+    if set(report["tools"]) != REQUIRED:
+        return {**report, "ok": False}
 
     def call(name, args, idx):
         r = rpc(
@@ -62,11 +80,16 @@ def check(p, live, hold=False):
         )
         if r.get("isError"):
             raise RuntimeError("MCP call failed: " + name)
-        return r.get("structuredContent") or json.loads(r["content"][0]["text"])
+        data = r.get("structuredContent") or json.loads(r["content"][0]["text"])
+        if isinstance(data, dict) and set(data) == {"result"}:
+            data = data["result"]
+        if not isinstance(data, dict):
+            raise RuntimeError("Invalid result for " + name)
+        return data
 
     state = call("skydive_status", {}, 4)
-    report["ready"] = state.get("ready", False)
-    print("Status", state, flush=True)
+    report["ready"] = state.get("ready") is True
+    print("Ready", report["ready"], flush=True)
     if live and report["ready"]:
         with tempfile.TemporaryDirectory(prefix="sky-ui-") as d:
             token = "SKY-" + secrets.token_hex(3).upper()
@@ -74,8 +97,15 @@ def check(p, live, hold=False):
                 [str(FIX), d], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
             ) as proc:
                 try:
-                    time.sleep(0.8)
-                    report["run"] = call(
+                    if not WINDOWS:
+                        # The Swift fixture creates its log before showing its windows.
+                        time.sleep(0.8)
+                    deadline = time.monotonic() + 5
+                    while not (Path(d) / "events.jsonl").exists():
+                        if proc.poll() is not None or time.monotonic() >= deadline:
+                            raise RuntimeError("Fixture unavailable")
+                        time.sleep(0.1)
+                    run = call(
                         "skydive_run",
                         {
                             "app_bundle_id": APP_ID,
@@ -85,10 +115,23 @@ def check(p, live, hold=False):
                         },
                         5,
                     )
+                    report["run"] = {
+                        k: v
+                        for k, v in run.items()
+                        if k in RUN_FIELDS and type(v) in (bool, int)
+                    }
+                    if WINDOWS:
+                        last = call("skydive_status", {}, 6).get("last_result")
+                        report["last_result_match"] = (
+                            isinstance(last, dict)
+                            and last.get("verified") is True
+                            and last.get("state") == run.get("state")
+                        )
                     result = Path(d) / "result.json"
                     report["fixture_match"] = (
                         result.exists()
-                        and json.loads(result.read_text())["value"] == token
+                        and json.loads(result.read_text(encoding="utf-8"))["value"]
+                        == token
                     )
                     if hold:
                         snapshot = Path(d) / "response.tmp"
@@ -112,7 +155,7 @@ def check(p, live, hold=False):
                         proc.terminate()
     report["ok"] = (
         report["ready"]
-        and len(report["tools"]) == 4
+        and report.get("last_result_match", True)
         and (not live or report.get("fixture_match") and report["run"].get("verified"))
     )
     return report
@@ -134,34 +177,47 @@ if __name__ == "__main__":
     parser.add_argument("-o", type=Path)
     args = parser.parse_args()
 
-    def expire(*_):
-        raise TimeoutError("check timed out")
-
-    signal.signal(signal.SIGALRM, expire)
-    signal.alarm(80)
+    if WINDOWS and args.show_result:
+        parser.error("--show-result is only available on macOS")
     # Disable other configured servers for this test client only.
     config_path = (
         Path(os.getenv("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"
     )
-    names = tomllib.loads(config_path.read_text()).get("mcp_servers", {})
-    cmd = ["codex", "app-server", "--stdio"]
+    names = {}
+    if config_path.is_file():
+        with config_path.open("rb") as config:
+            names = tomllib.load(config).get("mcp_servers", {})
+    # The default app-server transport is stdio.
+    cmd = ["codex.exe" if WINDOWS else "codex", "app-server"]
     if args.checkout:
         cmd += [
             "-c",
-            "mcp_servers.skydive.command=" + json.dumps(str(ROOT / ".venv/bin/python")),
+            "mcp_servers.skydive.command=" + json.dumps(str(PYTHON), ensure_ascii=False),
             "-c",
             "mcp_servers.skydive.args="
-            + json.dumps(["-IB", str(ROOT / "src/server.py")]),
+            + json.dumps(["-IB", str(ROOT / "src/server.py")], ensure_ascii=False),
         ]
+        if WINDOWS:
+            fields = ("EXE", "WINDOW", "EDITOR", "SEND", "STOP", "WORKING", "VOICE", "RESULT_ID")
+            allowed = [
+                "SKYDIVE_WIN_" + field
+                for field in fields
+                if "SKYDIVE_WIN_" + field in os.environ
+            ]
+            cmd += ["-c", "mcp_servers.skydive.env_vars=" + json.dumps(allowed)]
     for name in names:
         if name != "skydive" and name.replace("_", "").replace("-", "").isalnum():
             cmd.extend(["-c", f"mcp_servers.{name}.enabled=false"])
     with subprocess.Popen(
-        cmd, cwd=ROOT, text=True, stdin=-1, stdout=-1, stderr=subprocess.DEVNULL
+        cmd, cwd=ROOT, encoding="utf-8", stdin=-1, stdout=-1, stderr=subprocess.DEVNULL
     ) as server:
+        # Windows has no SIGALRM. Limit only this ephemeral app-server process.
+        watchdog = threading.Timer(80, server.kill)
+        watchdog.start()
         try:
             report = check(server, args.live, args.show_result)
         finally:
+            watchdog.cancel()
             server.stdin.close()
             try:
                 server.wait(3)

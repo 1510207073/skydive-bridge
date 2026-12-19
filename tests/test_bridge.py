@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from src import server
 
@@ -25,6 +25,13 @@ ACTIVE = {**IDLE, "working": True}
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         d = self.enterContext(tempfile.TemporaryDirectory())
+        # Exercise the existing macOS protocol even on a Windows test host.
+        # Keep the real host's file lock implementation for all tests.
+        self.enterContext(patch.object(server, "WINDOWS", False))
+        self.enterContext(patch.object(server, "_last_result", None))
+        self.enterContext(
+            patch.object(server.subprocess, "Popen", side_effect=AssertionError("live UI"))
+        )
         self.enterContext(patch.object(server, "LOCK", Path(d) / "lock"))
         self.enterContext(patch.object(server.time, "sleep", return_value=None))
 
@@ -41,6 +48,7 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(server.skydive_stop()["requested"])
 
     def test_status_rejects_drafts_voice_busy_and_missing_permission(self):
+        self.assertTrue(server.ready(IDLE))
         for flag in ("draft", "voice", "working"):
             with patch.object(server, "ax", return_value={**IDLE, flag: True}) as mock:
                 self.assertFalse(
@@ -48,6 +56,33 @@ class BridgeTests(unittest.TestCase):
                 )
                 mock.assert_called_once_with("status")
         self.assertFalse(server.ready({**IDLE, "trusted": False}))
+
+    def test_macos_uses_bundle_id_and_restores_hidden_composer(self):
+        replies = [
+            {**IDLE, "open": False, "editor": False},
+            {"pid": 52, "name": "Editor"},
+            {"submitted": True, "pid": 88},
+            ACTIVE,
+            IDLE,
+            IDLE,
+            {"match": True},
+            {"hide_sent": True},
+        ]
+        with (
+            patch.object(server, "ax", side_effect=replies) as ax,
+            patch.object(server, "time") as clock,
+        ):
+            clock.monotonic.side_effect = (tick / 4 for tick in range(1, 20))
+            result = asyncio.run(
+                server.skydive_run("Enter sample", "com.example.editor", "sample")
+            )
+        self.assertTrue(result["verified"])
+        self.assertNotIn("session", ax.call_args_list[2].kwargs)
+        self.assertEqual(
+            ax.call_args_list[-2],
+            call("target", app="com.example.editor", pid=52, expected="sample"),
+        )
+        ax.assert_called_with("hide", pid=88)
 
     def test_existing_text_is_not_evidence(self):
         with patch.object(server, "ax", side_effect=[IDLE, {"match": True}]):
